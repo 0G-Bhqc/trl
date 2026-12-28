@@ -76,6 +76,7 @@ from transformers import (
     TrainerCallback,
     is_trackio_available,
 )
+from transformers.core_model_loading import revert_weight_conversion
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.integrations.flash_attention import get_target_dtype
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
@@ -392,9 +393,9 @@ def _flash_attn():
 
     if torch.version.hip:
         return get_kernel("kernels-community/aiter-flash-attn", version=2)
-    # FlashAttention-3 has no kernels for Blackwell GPUs (compute capability 10 and above), FlashAttention-4 does
+    # FlashAttention-3 has no Blackwell kernels, and FlashAttention-4 crashes or hangs on some setups (#9153)
     if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
-        return get_kernel("kernels-community/flash-attn4", version=1)
+        return get_kernel("kernels-community/flash-attn2", version=4)
     return get_kernel("kernels-community/flash-attn3", version=1)
 
 
@@ -680,7 +681,7 @@ class TurnRecord:
             truncation. If `None`, the full vocabulary.
         output_sampler_ids (`np.ndarray`, *optional*):
             Array of shape `(len(output_ids), K)`: the ids of the sampler's most likely tokens at each position, padded
-            with `-1`. Used by score centering (`num_sampler_logprobs`).
+            with `-1`. Required with `score_centering=True`.
         output_sampler_logprobs (`np.ndarray`, *optional*):
             Array of shape `(len(output_ids), K)`: the sampler's log-probabilities of the tokens in
             `output_sampler_ids`, padded with `-inf`.
@@ -773,13 +774,15 @@ class _SampleBuilder:
         """Append tokens with a uniform or per-token supervision mask."""
         masks = [mask] * len(ids) if isinstance(mask, int) else mask
         if len(masks) != len(ids):
-            raise ValueError("loss mask must contain one entry per token")
+            raise ValueError("loss mask must contain one entry per token.")
         if any(masks) and logprobs is None:
-            raise ValueError("trainable tokens require one sampled logprob per token")
+            raise ValueError("trainable tokens require one sampled logprob per token.")
         if logprobs is not None and len(logprobs) != len(ids):
-            raise ValueError("logprobs must contain one entry per token")
+            raise ValueError("logprobs must contain one entry per token.")
         if sampling_mask is not None and len(sampling_mask) != len(ids):
-            raise ValueError("sampling mask must contain one entry per token")
+            raise ValueError("sampling mask must contain one entry per token.")
+        if np.shape(sampler_ids) != np.shape(sampler_logprobs):
+            raise ValueError("sampler ids and sampler logprobs must have the same shape.")
         self.tokens.extend(ids)
         self.loss_mask.extend(masks)
         self.logprobs.extend(logprobs if logprobs is not None else [0.0] * len(ids))
@@ -1396,7 +1399,7 @@ class AsyncRolloutLoop:
             return
         kv_matches = re.findall(r'^vllm:cache_config_info\{.*kv_cache_size_tokens="(\d+)"', text, re.M)
         if not kv_matches:
-            logger.warning("`/metrics` has no `kv_cache_size_tokens`, starting at `max_concurrent_rollouts`")
+            logger.warning("`/metrics` has no `kv_cache_size_tokens`, starting at `max_concurrent_rollouts`.")
             return
         kv_tokens = sum(map(int, kv_matches))
         max_model_len = max(model["max_model_len"] for model in models["data"] if model["max_model_len"])
@@ -1432,7 +1435,7 @@ class AsyncRolloutLoop:
                 # An empty match looks identical to a genuinely idle server (usage=0.0, queued=0), which is exactly
                 # the condition that grows the cap -- so a metrics rename/reformat must not fall through to that
                 # arithmetic silently.
-                logger.warning("vLLM /metrics missing KV usage or queue depth, KV cap unchanged")
+                logger.warning("vLLM /metrics missing KV usage or queue depth, KV cap unchanged.")
                 continue
             usage = max(map(float, usage_matches))
             running = sum(map(float, re.findall(r"^vllm:num_requests_running\{.*\} (\S+)", text, re.M)))
@@ -1788,7 +1791,7 @@ class AsyncRolloutLoop:
                 self._counters["rollout/vllm_retry_count"] += 1
                 sleep = min(2 ** min(attempt, 4), 16)
                 logger.warning(
-                    f"{label} failed ({type(e).__name__}: {e}); retry {attempt + 1}/{max_attempts} in {sleep}s"
+                    f"{label} failed ({type(e).__name__}: {e}); retry {attempt + 1}/{max_attempts} in {sleep}s."
                 )
                 await asyncio.sleep(sleep)
 
@@ -2253,6 +2256,12 @@ class AsyncRolloutLoop:
             }
             for seq in sequences:
                 masks = seq.sampling_mask if seq.sampling_mask is not None else [[]] * len(seq.input_ids)
+                if self.num_sampler_logprobs and not seq.sampler_ids.shape[1]:
+                    raise ValueError(
+                        "`score_centering=True` needs the sampler's top log-probabilities of every sampled token, but "
+                        "a rollout has none. Set `TurnRecord.output_sampler_ids` and `TurnRecord.output_sampler_logprobs` "
+                        "in your custom `generate_one` or `generate_one_turn`, or set `score_centering=False`."
+                    )
                 samples.append(
                     RolloutSample(
                         prompt=prompt,
@@ -2981,7 +2990,7 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
 
 
 def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
-    """Yield `(name, tensor)` for every parameter and persistent buffer the vLLM server receives, by checkpoint name.
+    """Yield `(name, tensor)` for every parameter and persistent buffer the vLLM server receives, by transformers name.
 
     The weight manifest built once in `__init__` and the stream sent by `_streaming_iter` must agree
     element-for-element — the server sizes its receive buffers from the manifest — so both walk this generator rather
@@ -3873,10 +3882,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 # Collect weight metadata once — names/dtypes/shapes are fixed for the lifetime of training.
                 # DTensor.shape returns the global shape without triggering any all-gather.
                 weight_names, weight_dtype_names, weight_shapes = [], [], []
+                base_model = model.get_base_model() if is_peft_model(model) else model
                 for name, param in _iter_vllm_named_params(model):
-                    weight_names.append(name)
-                    weight_dtype_names.append(str(param.dtype).split(".")[-1])
-                    weight_shapes.append(list(param.shape))
+                    # Reverted on the meta device, which gives the checkpoint names and shapes without gathering
+                    meta = torch.empty(param.shape, dtype=param.dtype, device="meta")
+                    for checkpoint_name, tensor in revert_weight_conversion(base_model, {name: meta}).items():
+                        weight_names.append(checkpoint_name)
+                        weight_dtype_names.append(str(tensor.dtype).split(".")[-1])
+                        weight_shapes.append(list(tensor.shape))
                 self.weight_transfer = WeightTransferClient(
                     vllm_client=self.vllm_client,
                     weight_update_info={
@@ -4292,6 +4305,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 for module in model.modules()
                 if isinstance(module, LoraLayer)
             }
+        base_model = model.get_base_model() if is_peft_model(model) else model
         for name, param in _iter_vllm_named_params(model):
             if param in lora_layers:
                 # A model sharded at load time has DTensor base weights next to plain LoRA weights, so the delta
@@ -4302,7 +4316,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
             if param.is_cpu:
                 param = param.to(device)
             full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
-            yield name, full
+            # vLLM takes the checkpoint names and layout, which transformers converts on load (#9027)
+            yield from revert_weight_conversion(base_model, {name: full}).items()
 
     def _sync_weight(self):
         """Publish the current policy to vLLM, then bump the version the rollout worker requests.

@@ -398,7 +398,7 @@ class GRPOTrainer(_BaseTrainer):
             self._tokenizer = processing_class
             self._is_vlm = False
         else:
-            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`")
+            raise TypeError("The `processing_class` must be either a `PreTrainedTokenizerBase` or a `ProcessorMixin`.")
 
         # A text-only sample (a text-only dataset, or a text-only batch of a mixed one) leaves the vision tower of a
         # vision-language model without gradients, so DDP must look for unused parameters. transformers only enables
@@ -665,7 +665,7 @@ class GRPOTrainer(_BaseTrainer):
             if len(args.reward_weights) != len(reward_funcs):
                 raise ValueError(
                     f"Number of reward weights ({len(args.reward_weights)}) must match number of reward "
-                    f"functions ({len(reward_funcs)})"
+                    f"functions ({len(reward_funcs)})."
                 )
             self.reward_weights = torch.tensor(args.reward_weights, dtype=torch.float32)
         else:
@@ -3102,12 +3102,21 @@ class GRPOTrainer(_BaseTrainer):
             # Apply weights to each reward function's output and sum
             rewards = (rewards_per_func * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
             rewards[unscorable_mask] = torch.nan
-            mean_grouped_rewards = torch.nanmean(rewards.view(-1, num_generations), dim=1)
+            grouped = rewards.view(-1, num_generations)
+            # The float32 mean of a constant group can differ from its reward by one ULP. Use the exact
+            # reward as the baseline in that case, ignoring missing scores and preserving even tiny differences.
+            missing = grouped.isnan()
+            group_max = grouped.masked_fill(missing, -torch.inf).amax(dim=1)
+            group_min = grouped.masked_fill(missing, torch.inf).amin(dim=1)
+            is_constant = group_max == group_min
+            mean_grouped_rewards = torch.where(is_constant, group_min, torch.nanmean(grouped, dim=1))
             mean_grouped_rewards = mean_grouped_rewards.repeat_interleave(num_generations, dim=0)
             if self.scale_rewards in ["group", "none"]:
                 # If self.scale_rewards = "none", we'll only use std_rewards to check for zero std for logging
                 if num_generations > 1:
-                    std_rewards = nanstd(rewards.view(-1, num_generations), dim=1)
+                    std_rewards = nanstd(grouped, dim=1)
+                    # Keep the undefined standard deviation of a single scorable completion.
+                    std_rewards = std_rewards.masked_fill(is_constant & ~std_rewards.isnan(), 0.0)
                     std_rewards = std_rewards.repeat_interleave(num_generations, dim=0)
                 else:  # doesn't occur during training, but could occur in eval when num_generations_eval=1
                     std_rewards = torch.zeros_like(rewards)
@@ -3127,6 +3136,10 @@ class GRPOTrainer(_BaseTrainer):
             if self.scale_rewards != "none":
                 advantages = advantages / (std_rewards + 1e-4)
             is_std_zero = torch.isclose(std_rewards, torch.zeros_like(std_rewards))  # for logging
+            if self.scale_rewards == "batch":
+                # A constant batch can also have a rounding residue. Keep undefined standard deviations distinct.
+                batch_is_constant = group_max.amax() == group_min.amin()
+                is_std_zero |= batch_is_constant & ~std_rewards.isnan()
 
         elif self.multi_objective_aggregation == "normalize_then_sum":
             grouped = rewards_per_func.view(-1, num_generations, len(self.reward_funcs))
@@ -3134,10 +3147,11 @@ class GRPOTrainer(_BaseTrainer):
             std_k = nanstd(grouped, dim=1, keepdim=True) if num_generations > 1 else torch.zeros_like(mean_k)
             reward_k = (grouped - mean_k) / (std_k + 1e-4)
             # A constant reward has a `nanstd` residue instead of 0, which the two divisions below turn into an
-            # order-one advantage. Zero it. NaN maps to -inf/+inf in `amax`/`amin`, so a group that is constant apart
-            # from a missing reward counts as constant too.
-            group_max = torch.nan_to_num(grouped, nan=-torch.inf).amax(dim=1, keepdim=True)
-            group_min = torch.nan_to_num(grouped, nan=torch.inf).amin(dim=1, keepdim=True)
+            # order-one advantage. Zero it. Missing rewards are ignored by `amax`/`amin`, so a group that is constant
+            # apart from a missing reward counts as constant too.
+            missing = grouped.isnan()
+            group_max = grouped.masked_fill(missing, -torch.inf).amax(dim=1, keepdim=True)
+            group_min = grouped.masked_fill(missing, torch.inf).amin(dim=1, keepdim=True)
             reward_k = torch.where(group_max == group_min, torch.zeros_like(reward_k), reward_k)
             reward_k = reward_k.view(-1, len(self.reward_funcs))
             rewards = (reward_k * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
@@ -3249,7 +3263,7 @@ class GRPOTrainer(_BaseTrainer):
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
-            raise ValueError("The `GRPOTrainer` does not support returning outputs")
+            raise ValueError("The `GRPOTrainer` does not support returning outputs.")
         return self._compute_loss(model, inputs)
 
     @staticmethod
@@ -3505,7 +3519,7 @@ class GRPOTrainer(_BaseTrainer):
             )
             per_token_loss = -phi_seq * advantages * per_token_logps * vespo_mask
         else:
-            raise ValueError(f"Unknown loss type: {self.loss_type}")
+            raise ValueError(f"Unknown loss type: {self.loss_type}.")
 
         if self.off_policy_mask_threshold is not None:
             per_token_loss = per_token_loss * off_policy_mask
@@ -3551,7 +3565,7 @@ class GRPOTrainer(_BaseTrainer):
             policy_loss = loss.detach()
             loss = loss / normalizer
         else:
-            raise ValueError(f"Unknown loss type: {self.loss_type}")
+            raise ValueError(f"Unknown loss type: {self.loss_type}.")
 
         # Entropy bonus: add entropy regularization to encourage exploration. _entropy_bonus_enabled is set
         # whenever a non-zero static coef is set OR adaptive mode is enabled (adaptive stays enabled even when
@@ -3812,7 +3826,6 @@ class GRPOTrainer(_BaseTrainer):
                     df = pd.concat(
                         [df_base, pd.Series(images, name="image")],
                         axis=1,
-                        copy=False,
                     )
                 else:
                     df = df_base
